@@ -945,6 +945,43 @@ READERS = {'notes': notes}
             self.assertNotIn('abcDEF1234567890', json.dumps(rows))
             self.assertIn('notes', [r['source'] for r in status(self.data, home=self.home)['sources']])
 
+    def test_unchanged_run_skips_state_rewrite_and_prunes_stale_discovery(self):
+        p = self.path('Library/Application Support/Chromium/Default/History')
+        con = self.db(p, """CREATE TABLE urls(id INTEGER PRIMARY KEY,url TEXT,title TEXT);
+            CREATE TABLE visits(id INTEGER PRIMARY KEY,url INTEGER,visit_time INTEGER,visit_duration INTEGER,transition INTEGER,from_visit INTEGER);
+            INSERT INTO urls VALUES(1,'https://example.test','title');""")
+        self.addCleanup(con.close)
+        stamp = int((NOW - core.CHROME).total_seconds() * 1_000_000)
+        con.execute('INSERT INTO visits VALUES(1,1,?,0,0,0)', (stamp,))
+        con.commit()
+        # Noise dir under Application Support must be pruned and never retained in _discovery.
+        noise = self.path('Library/Application Support/ExampleApp/metrics-archive/sub/History')
+        noise.write_text('ignored')
+        self.assertEqual(self.run_reader('browser')['count'], 1)
+        state_path = self.data / 'sources/browser/.state.json'
+        before = state_path.stat()
+        self.assertNotIn(core.digest(str(noise.parent)), core.load_json(state_path)['cursors']['_discovery'])
+        # Inject a stale discovery key and verify it gets evicted once, then next steady run skips rewrite.
+        st = core.load_json(state_path)
+        st['cursors']['_discovery']['stale_key'] = {'stamp': [1], 'dirs': [], 'files': []}
+        core.atomic_json(state_path, st)
+        self.assertEqual(self.run_reader('browser')['count'], 0)
+        self.assertNotIn('stale_key', core.load_json(state_path)['cursors']['_discovery'])
+        steady = state_path.stat()
+        self.assertEqual(self.run_reader('browser')['count'], 0)
+        after = state_path.stat()
+        self.assertEqual((after.st_ino, after.st_mtime_ns), (steady.st_ino, steady.st_mtime_ns))
+
+    def test_snapshot_works_with_clonefile_and_copy_fallback(self):
+        p = self.path('snap/test.db')
+        con = self.db(p, 'PRAGMA journal_mode=WAL; CREATE TABLE t(x INT); INSERT INTO t VALUES(42);')
+        self.addCleanup(con.close)
+        with core.snapshot(p) as snap:
+            self.assertEqual(snap.execute('SELECT x FROM t').fetchone()[0], 42)
+        with patch.object(core, '_try_clonefile', return_value=False):
+            with core.snapshot(p) as snap:
+                self.assertEqual(snap.execute('SELECT x FROM t').fetchone()[0], 42)
+
 
 if __name__ == '__main__':
     unittest.main()

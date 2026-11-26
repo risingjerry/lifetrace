@@ -53,8 +53,11 @@ def run_one(name, data_dir, since, *, dry_run=False, explicit=False, home=None, 
                 lock = stack.enter_context((root / '.run.lock').open('a'))
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 (root / '.run.lock').chmod(0o600)
-            state = load_json(root / '.state.json')
+            state_path = root / '.state.json'
+            state = load_json(state_path)
             cursors = state.get('cursors', {})
+            before_cursors = (None if dry_run
+                              else json.dumps(cursors, ensure_ascii=False, sort_keys=True, separators=(',', ':')))
             for row in READERS[name](ctx, cursors):
                 sink.append(row)
             sink.close()  # fsync all lines BEFORE persisting any source cursor.
@@ -66,7 +69,14 @@ def run_one(name, data_dir, since, *, dry_run=False, explicit=False, home=None, 
             report['runtime_s'] = round(time.monotonic() - started, 3)
             report['checked_at'] = iso(now)
             if not dry_run:
-                atomic_json(root / '.state.json', dict(cursors=cursors))
+                after_cursors = json.dumps(cursors, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+                needs_state = (not state_path.exists() or after_cursors != before_cursors
+                               or sink.count > 0 or sink.duplicates > 0)
+                if not needs_state:
+                    state_mtime = state_path.stat().st_mtime_ns
+                    needs_state = any(p.stat().st_mtime_ns > state_mtime for p in root.glob('*.jsonl'))
+                if needs_state:
+                    atomic_json(state_path, dict(cursors=cursors))
                 atomic_json(root / '.status.json', report)
     except Exception as exc:
         report.update(status='busy' if isinstance(exc, BlockingIOError) else 'unavailable',

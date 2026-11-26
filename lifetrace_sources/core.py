@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import datetime as dt
 import hashlib
 import json
@@ -10,6 +11,7 @@ from pathlib import Path
 import re
 import shutil
 import sqlite3
+import sys
 import tempfile
 from urllib.parse import unquote_plus
 
@@ -258,7 +260,7 @@ def database_stamp(path):
     return [file_stamp(str(path) + suffix) for suffix in ('', '-wal')]
 
 
-def tree_files(root, cache, wanted, *, max_depth=None, prune=(), on_error=None):
+def tree_files(root, cache, wanted, *, max_depth=None, prune=(), on_error=None, visited=None):
     """Cache directory listings, not whole subtrees: nested edits still get stat'ed.
 
     Only directory names and matching filenames are retained, never file contents.
@@ -280,6 +282,13 @@ def tree_files(root, cache, wanted, *, max_depth=None, prune=(), on_error=None):
         old = cache.get(key, {})
         if old.get('stamp') == stamp:
             dirs, files = old['dirs'], old['files']
+            if prune:
+                filtered = [name for name in dirs if name not in prune]
+                if len(filtered) != len(dirs):
+                    dirs = filtered
+                    cache[key] = dict(stamp=stamp, dirs=dirs, files=files)
+            if visited is not None:
+                visited.add(key)
         else:
             dirs, files = [], []
             try:
@@ -298,12 +307,37 @@ def tree_files(root, cache, wanted, *, max_depth=None, prune=(), on_error=None):
                 continue
             if clean([dirs, files]) == [dirs, files] and file_stamp(parent) == stamp:
                 cache[key] = dict(stamp=stamp, dirs=dirs, files=files)
+                if visited is not None:
+                    visited.add(key)
             else:
                 cache.pop(key, None)
         for name in files:
             yield parent / name
         if max_depth is None or depth < max_depth:
             pending.extend((parent / name, depth + 1) for name in dirs)
+
+
+_CLONEFILE = None
+
+
+def _try_clonefile(src, dst):
+    """Use macOS APFS copy-on-write clonefile(2) for zero-copy DB snapshots when on the same volume."""
+    global _CLONEFILE
+    if sys.platform != 'darwin':
+        return False
+    if _CLONEFILE is None:
+        try:
+            libc = ctypes.CDLL('/usr/lib/libSystem.B.dylib')
+            fn = libc.clonefile
+            fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32]
+            fn.restype = ctypes.c_int
+            _CLONEFILE = fn
+        except Exception:
+            _CLONEFILE = False
+    if not _CLONEFILE:
+        return False
+    # CLONE_NOFOLLOW = 0x0001
+    return _CLONEFILE(os.fsencode(src), os.fsencode(dst), 0x0001) == 0
 
 
 @contextlib.contextmanager
@@ -333,7 +367,10 @@ def snapshot(path):
                 dest = Path(str(target) + suffix)
                 dest.unlink(missing_ok=True)
                 if info is not None:
-                    shutil.copyfile(str(path) + suffix, dest)
+                    src = str(path) + suffix
+                    if not _try_clonefile(src, dest):
+                        dest.unlink(missing_ok=True)
+                        shutil.copyfile(src, dest)
                     dest.chmod(0o600)
             if before == stamp():
                 break

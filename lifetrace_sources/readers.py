@@ -32,16 +32,31 @@ class Context:
         self.issues.append({'target': str(target), 'reason': type(error).__name__})
 
 
+_HISTORY_PRUNE = frozenset({
+    'Cache', 'Code Cache', 'GPUCache', 'node_modules', 'Service Worker',
+    '.git', 'Crashpad', 'Extensions', 'IndexedDB', 'Local Storage', 'Session Storage',
+    'File System', 'blob_storage', 'DawnCache', 'DawnGraphiteCache', 'DawnWebGPUCache',
+    'GrShaderCache', 'ShaderCache', 'Cache_Data', 'WebStorage', 'component_crx_cache',
+    'metrics-archive', 'metrics-data-repo', 'local-sync-backups', 'publisher-journal',
+})
+
+_MEDIA_PRUNE = frozenset({
+    'Cache', 'Resources', '.jy-trash', 'CEF', 'ParfaitServer', 'custom_agent',
+    'matting', 'adjust_video', 'timelines', 'audio', 'video', 'TextTemplate',
+})
+
+
 def history_paths(home, cache=None):
     support = home / 'Library/Application Support'
     found = []
     cache = {} if cache is None else cache
     if support.exists():
+        visited = set()
         for vendor in support.iterdir():
             if not vendor.is_dir():
                 continue
             for path in tree_files(vendor, cache, lambda n: n == 'History', max_depth=3,
-                                   prune={'Cache', 'Code Cache', 'GPUCache', 'node_modules', 'Service Worker'}):
+                                   prune=_HISTORY_PRUNE, visited=visited):
                 relative = path.parent.relative_to(vendor)
                 app = vendor.name
                 if vendor.name in ('Google', 'Microsoft') and relative.parts:
@@ -49,6 +64,9 @@ def history_paths(home, cache=None):
                 elif vendor.name == 'BraveSoftware':
                     app = 'Brave'
                 found.append((path, app, str(relative)))
+        for stale in list(cache):
+            if stale not in visited:
+                del cache[stale]
     safari = home / 'Library/Safari/History.db'
     try:
         safari.stat()
@@ -518,12 +536,14 @@ def media_projects(ctx, state):
         candidates[app, str(path)] = (name or path.stem, when, clock)
 
     discovery = state.setdefault('_discovery', {})
+    visited = set()
     for app in ('JianyingPro', 'CapCut'):
         for root in (ctx.home / 'Movies' / app, ctx.home / 'Library/Application Support' / app):
             if not root.exists():
                 continue
             # Metadata only, never parse the potentially huge timeline contents.
-            metadata = sorted(tree_files(root, discovery, lambda n: n in ('root_meta_info.json', 'draft_meta_info.json')))
+            metadata = sorted(tree_files(root, discovery, lambda n: n in ('root_meta_info.json', 'draft_meta_info.json'),
+                                         prune=_MEDIA_PRUNE, visited=visited))
             for path in (p for p in metadata if p.name == 'root_meta_info.json'):
                 try:
                     d = json.loads(path.read_text())
@@ -577,11 +597,13 @@ def media_projects(ctx, state):
             old = discovery.get(key, {})
             if old.get('stamp') == stamp:
                 dirs = old['dirs']
+                visited.add(key)
             else:
                 with os.scandir(parent) as entries:
                     dirs = [e.name for e in entries if e.is_dir()]
                 if clean(dirs) == dirs and file_stamp(parent) == stamp:
                     discovery[key] = dict(stamp=stamp, dirs=dirs)
+                    visited.add(key)
                 else:
                     discovery.pop(key, None)
         except OSError as exc:
@@ -598,6 +620,9 @@ def media_projects(ctx, state):
                     pending.append((library, depth + 1))
             except OSError as exc:
                 ctx.issue('Final Cut', exc)
+    for stale in list(discovery):
+        if stale not in visited:
+            del discovery[stale]
     ctx.details['projects'] = len(candidates)
     if not candidates:
         ctx.details['availability'] = 'missing'
